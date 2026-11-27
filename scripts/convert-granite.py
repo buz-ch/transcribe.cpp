@@ -47,6 +47,11 @@ Variant differences handled in one dispatch:
     tie_word_embeddings = True       (no lm_head in safetensors; head
                                       reuses embed_tokens)
 
+  granite-speech-5.0-2b
+    Same tensors / tokenizer / chat template as granite-speech-4.1-2b.
+    LM context extended 4096 -> 16384 with YaRN (factor 4), emitted as
+    stt.granite.decoder.rope_scaling.* (absent on older variants).
+
 KV emitted (consumed by Stage 4 read_granite_hparams):
 
   general.architecture   = "granite_speech"
@@ -68,7 +73,9 @@ KV emitted (consumed by Stage 4 read_granite_hparams):
 
   stt.granite.encoder.*  Conformer hparams + cat_hidden_layers
   stt.granite.projector.* Q-Former hparams + linear-lift dims
-  stt.granite.decoder.*  Granite-4 hparams (incl. multipliers)
+  stt.granite.decoder.*  Granite-4 hparams (incl. multipliers, optional
+                         rope_scaling.{type,factor,original_max_position_embeddings,
+                         beta_fast,beta_slow})
   stt.granite.audio_token_id / window_size / downsample_rate
   stt.frontend.*         torchaudio melspec parameters
 
@@ -126,6 +133,7 @@ LANG_BY_VARIANT = {
     "granite-4.0-1b-speech":      ["en", "fr", "de", "es", "pt", "ja"],
     "granite-speech-4.1-2b":      ["en", "fr", "de", "es", "pt", "ja"],
     "granite-speech-4.1-2b-plus": ["en", "fr", "de", "es", "pt"],
+    "granite-speech-5.0-2b":      ["en", "fr", "de", "es", "pt", "ja"],
 }
 
 # Translation targets are not exactly the ASR language set: the base AR
@@ -135,6 +143,7 @@ LANG_BY_VARIANT = {
 TRANSLATION_TARGET_LANG_BY_VARIANT = {
     "granite-4.0-1b-speech": ["en", "fr", "de", "es", "pt", "ja", "it", "zh"],
     "granite-speech-4.1-2b": ["en", "fr", "de", "es", "pt", "ja", "it", "zh"],
+    "granite-speech-5.0-2b": ["en", "fr", "de", "es", "pt", "ja", "it", "zh"],
 }
 
 
@@ -310,6 +319,29 @@ def read_hparams(config: dict, preproc: dict, processor: dict) -> dict:
         else txt.get("rope_theta", 10000.0)
     )
 
+    # RoPE scaling. granite-speech-5.0-2b extends the Granite-4 LM from
+    # 4096 to 16384 positions with YaRN (factor 4). YaRN rescales the
+    # rotary frequencies at every position, not just past the original
+    # window, so it must be applied even to short clips. Older variants
+    # carry no scaling and emit no rope_scaling.* keys.
+    rope_scaling = txt.get("rope_scaling") or rope_params
+    rope_type = str(rope_scaling.get("rope_type", rope_scaling.get("type", "default")) or "default")
+    if rope_type not in ("default", "yarn"):
+        raise ValueError(f"unsupported text_config rope_type {rope_type!r}")
+    yarn = None
+    if rope_type == "yarn":
+        for unsupported in ("attention_factor", "mscale", "mscale_all_dim"):
+            if rope_scaling.get(unsupported) is not None:
+                raise ValueError(f"YaRN {unsupported} is not supported by the granite runtime")
+        if rope_scaling.get("truncate", True) is not True:
+            raise ValueError("YaRN truncate=False is not supported by the granite runtime")
+        yarn = {
+            "factor":       float(rope_scaling["factor"]),
+            "original_max": int(rope_scaling["original_max_position_embeddings"]),
+            "beta_fast":    float(rope_scaling.get("beta_fast") or 32.0),
+            "beta_slow":    float(rope_scaling.get("beta_slow") or 1.0),
+        }
+
     # Frontend (torchaudio MelSpectrogram). preprocessor_config.json only
     # records the explicit melspec_kwargs; the remaining torchaudio
     # defaults (hann_periodic window, center=True, reflect pad, htk mel
@@ -363,6 +395,7 @@ def read_hparams(config: dict, preproc: dict, processor: dict) -> dict:
         "dec_rms_norm_eps": float(txt["rms_norm_eps"]),
         "dec_rope_theta":   rope_theta,
         "dec_max_pos_emb":  int(txt["max_position_embeddings"]),
+        "dec_rope_yarn":    yarn,
         "dec_vocab_size":   int(txt["vocab_size"]),
         "dec_tie_embeds":   tie,
         # Granite-4 scalar multipliers — silently degrade accuracy if missed.
@@ -666,6 +699,7 @@ def convert(model_dir: Path, out_path: Path, variant: str, repo_id: str | None =
                 "granite-4.0-1b-speech":      "Granite Speech 4.0 1B",
                 "granite-speech-4.1-2b":      "Granite Speech 4.1 2B",
                 "granite-speech-4.1-2b-plus": "Granite Speech 4.1 2B Plus",
+                "granite-speech-5.0-2b":      "Granite Speech 5.0 2B",
             }[variant],
             basename="granite-speech",
             size_label=size_label,
@@ -691,6 +725,7 @@ def convert(model_dir: Path, out_path: Path, variant: str, repo_id: str | None =
             "granite-4.0-1b-speech":      True,
             "granite-speech-4.1-2b":      True,
             "granite-speech-4.1-2b-plus": False,
+            "granite-speech-5.0-2b":      True,
         }
         can_translate = bool(translation_caps.get(variant, False))
         writer.add_bool("stt.capability.translate",
@@ -715,6 +750,7 @@ def convert(model_dir: Path, out_path: Path, variant: str, repo_id: str | None =
             "granite-4.0-1b-speech":      True,
             "granite-speech-4.1-2b":      True,
             "granite-speech-4.1-2b-plus": True,
+            "granite-speech-5.0-2b":      True,
         }
         writer.add_bool("stt.capability.vocabulary",
                         bool(vocabulary_caps.get(variant, False)))
@@ -724,7 +760,8 @@ def convert(model_dir: Path, out_path: Path, variant: str, repo_id: str | None =
         # ---- tokenizer.ggml.* (llama.cpp "gpt2" byte-level BPE) ----
         #
         # Pretokenizer flavor differs across granite-speech variants:
-        #   - granite-4.0-1b-speech / granite-speech-4.1-2b  use a custom
+        #   - granite-4.0-1b-speech / granite-speech-4.1-2b / granite-speech-5.0-2b
+        #     use a custom
         #     Split-then-ByteLevel sequence with a \p{N}{1,3} digit rule
         #     (the "granite" flavor in transcribe::unicode::pretokenize_granite).
         #   - granite-speech-4.1-2b-plus uses plain ByteLevel(use_regex=true),
@@ -793,6 +830,14 @@ def convert(model_dir: Path, out_path: Path, variant: str, repo_id: str | None =
         writer.add_float32("stt.granite.decoder.rms_norm_eps",  hp["dec_rms_norm_eps"])
         writer.add_float32("stt.granite.decoder.rope_theta",    hp["dec_rope_theta"])
         writer.add_uint32("stt.granite.decoder.max_position_embeddings", hp["dec_max_pos_emb"])
+        if hp["dec_rope_yarn"] is not None:
+            y = hp["dec_rope_yarn"]
+            writer.add_string("stt.granite.decoder.rope_scaling.type", "yarn")
+            writer.add_float32("stt.granite.decoder.rope_scaling.factor", y["factor"])
+            writer.add_uint32("stt.granite.decoder.rope_scaling.original_max_position_embeddings",
+                              y["original_max"])
+            writer.add_float32("stt.granite.decoder.rope_scaling.beta_fast", y["beta_fast"])
+            writer.add_float32("stt.granite.decoder.rope_scaling.beta_slow", y["beta_slow"])
         writer.add_bool("stt.granite.decoder.tie_word_embeddings", hp["dec_tie_embeds"])
         writer.add_uint32("stt.granite.decoder.vocab_size",     hp["dec_vocab_size"])
         # Granite-4 scalar multipliers — must be baked into the graph.

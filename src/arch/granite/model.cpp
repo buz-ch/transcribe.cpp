@@ -540,6 +540,13 @@ static int granite_keyword_room(int ceiling, int n_audio) {
     return ceiling - k_gen_reserve - n_audio - k_prompt_overhead_tokens;
 }
 
+// granite-speech-4.1-2b and granite-speech-5.0-2b share a prompt contract:
+// the punctuated ASR instruction as the default, and IBM-documented
+// translation with keyword biasing.
+static bool granite_is_2b_base(const GraniteModel * cm) {
+    return cm->hparams.variant == "granite-speech-4.1-2b" || cm->hparams.variant == "granite-speech-5.0-2b";
+}
+
 // Build the prompt prefix/suffix token-id lists from the shared run params and
 // model variant (the audio tokens splice in between). Single source of truth
 // for run() and run_batch(). `keyword_room` bounds the vocabulary's tokens;
@@ -553,7 +560,7 @@ static transcribe_status build_granite_affixes(GraniteModel *                cm,
     const bool  is_plus  = cm->hparams.variant == "granite-speech-4.1-2b-plus";
     bool        asr_mode = true;  // plain transcription instruction (no task swap)
     std::string instruction;
-    if (cm->hparams.variant == "granite-speech-4.1-2b") {
+    if (granite_is_2b_base(cm)) {
         instruction = "transcribe the speech with proper punctuation and capitalization.";
     } else if (cm->hparams.variant == "granite-speech-4.1-2b-plus") {
         instruction = " can you transcribe the speech into a written format?";
@@ -602,13 +609,13 @@ static transcribe_status build_granite_affixes(GraniteModel *                cm,
     // Generic vocabulary as IBM's keyword-list biasing: " Keywords: {terms}"
     // (", ") appended to the instruction. On -plus the documented KWB form of
     // the ASR instruction is capitalized ("Can you ..."). Translate + keywords
-    // is IBM-documented for 4.1 and measured usable there; granite-4.0 drops
+    // is IBM-documented for 4.1-2b / 5.0-2b and measured usable on 4.1-2b; granite-4.0 drops
     // the translation for most inputs when keywords are added, and keywords
     // with -plus timestamps / speaker attribution are untested, so those
     // combinations ignore the vocabulary.
     if (const std::vector<std::string> terms = transcribe::prompting::terms(params); !terms.empty()) {
         const bool translate = params->task == TRANSCRIBE_TASK_TRANSLATE;
-        if (translate && cm->hparams.variant != "granite-speech-4.1-2b") {
+        if (translate && !granite_is_2b_base(cm)) {
             log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
                     "granite: vocabulary is not supported with translation on this variant; ignoring %zu term(s)",
                     terms.size());
@@ -1100,7 +1107,7 @@ transcribe_status run(transcribe_session *          ctx_base,
     // 0.02-0.04pp). Match the model card per variant.
     //
     //   granite-4.0-1b-speech            : "can you transcribe the speech into a written format?"
-    //   granite-speech-4.1-2b            : "transcribe the speech with proper punctuation and capitalization."
+    //   granite-speech-4.1-2b / 5.0-2b   : "transcribe the speech with proper punctuation and capitalization."
     //   granite-speech-4.1-2b-plus       : " can you transcribe the speech into a written format?"
     //                                       (leading space matters: BPE token IDs differ)
     //                                       PLUS a Granite-specific system prompt (see use_granite4_chat below).

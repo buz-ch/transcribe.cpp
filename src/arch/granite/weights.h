@@ -94,7 +94,16 @@ struct GraniteHParams {
     std::string dec_hidden_act;        // "silu"
     float       dec_rms_norm_eps            = 0.0f;
     float       dec_rope_theta              = 0.0f;
-    int32_t     dec_max_position_embeddings = 0;      // 4096
+    int32_t     dec_max_position_embeddings = 0;  // 4096 (16384 on 5.0-2b)
+    // RoPE scaling (stt.granite.decoder.rope_scaling.*). Absent on 4.x GGUFs,
+    // which keep plain NeoX RoPE. granite-speech-5.0-2b uses YaRN factor 4
+    // over an original 4096-position window; YaRN rescales the frequencies at
+    // every position, so it applies to short inputs too.
+    bool        dec_rope_yarn               = false;
+    float       dec_rope_yarn_factor        = 1.0f;
+    int32_t     dec_rope_yarn_original_max  = 0;  // 4096
+    float       dec_rope_yarn_beta_fast     = 32.0f;
+    float       dec_rope_yarn_beta_slow     = 1.0f;
     bool        dec_tie_word_embeddings     = false;  // true on -plus only
     int32_t     dec_vocab_size              = 0;      // 100353
 

@@ -185,6 +185,50 @@ transcribe_status read_granite_hparams(const gguf_context * gguf, GraniteHParams
         st != TRANSCRIBE_OK) {
         return st;
     }
+    {
+        std::string rope_scaling_type;
+        if (auto st = read_optional_string_kv(gguf, "stt.granite.decoder.rope_scaling.type", kFamilyTag, "none",
+                                              rope_scaling_type);
+            st != TRANSCRIBE_OK) {
+            return st;
+        }
+        if (rope_scaling_type == "yarn") {
+            hp.dec_rope_yarn = true;
+            if (auto st = read_required_f32_kv(gguf, "stt.granite.decoder.rope_scaling.factor", kFamilyTag,
+                                               hp.dec_rope_yarn_factor);
+                st != TRANSCRIBE_OK) {
+                return st;
+            }
+            if (auto st =
+                    read_required_u32_kv(gguf, "stt.granite.decoder.rope_scaling.original_max_position_embeddings",
+                                         kFamilyTag, hp.dec_rope_yarn_original_max);
+                st != TRANSCRIBE_OK) {
+                return st;
+            }
+            if (auto st = read_required_f32_kv(gguf, "stt.granite.decoder.rope_scaling.beta_fast", kFamilyTag,
+                                               hp.dec_rope_yarn_beta_fast);
+                st != TRANSCRIBE_OK) {
+                return st;
+            }
+            if (auto st = read_required_f32_kv(gguf, "stt.granite.decoder.rope_scaling.beta_slow", kFamilyTag,
+                                               hp.dec_rope_yarn_beta_slow);
+                st != TRANSCRIBE_OK) {
+                return st;
+            }
+            if (!(hp.dec_rope_yarn_factor > 1.0f) || hp.dec_rope_yarn_original_max <= 0 ||
+                hp.dec_rope_yarn_original_max > hp.dec_max_position_embeddings) {
+                log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+                        "granite: invalid YaRN rope_scaling (factor=%g, original_max=%d, max_position=%d)",
+                        static_cast<double>(hp.dec_rope_yarn_factor), hp.dec_rope_yarn_original_max,
+                        hp.dec_max_position_embeddings);
+                return TRANSCRIBE_ERR_GGUF;
+            }
+        } else if (rope_scaling_type != "none") {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "granite: unsupported decoder rope_scaling.type '%s'",
+                    rope_scaling_type.c_str());
+            return TRANSCRIBE_ERR_GGUF;
+        }
+    }
     if (auto st = read_optional_bool_kv(gguf, "stt.granite.decoder.tie_word_embeddings", kFamilyTag, false,
                                         hp.dec_tie_word_embeddings);
         st != TRANSCRIBE_OK) {
