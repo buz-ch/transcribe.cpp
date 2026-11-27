@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -51,7 +52,7 @@ namespace {
 // Mirrors decoder.cpp's read_tensor_to_f32 (including the F32 fast
 // path that exists because the type_traits[F32] entry leaves to_float
 // null upstream — F32 dequant is the identity).
-bool dequantize_to_f32(const ggml_tensor * t, std::vector<float> & out) {
+bool dequantize_to_f32(const ggml_tensor * t, const void * data, std::vector<float> & out) {
     const int64_t nelem = ggml_nelements(t);
     if (nelem <= 0) {
         std::fprintf(stderr, "transcribe-quantize: tensor \"%s\" has nelem=%lld\n", t->name, (long long) nelem);
@@ -60,7 +61,7 @@ bool dequantize_to_f32(const ggml_tensor * t, std::vector<float> & out) {
     out.resize((size_t) nelem);
 
     if (t->type == GGML_TYPE_F32) {
-        std::memcpy(out.data(), t->data, (size_t) nelem * sizeof(float));
+        std::memcpy(out.data(), data, (size_t) nelem * sizeof(float));
         return true;
     }
     const auto * tt = ggml_get_type_traits(t->type);
@@ -68,7 +69,7 @@ bool dequantize_to_f32(const ggml_tensor * t, std::vector<float> & out) {
         std::fprintf(stderr, "transcribe-quantize: type %s has no to_float\n", ggml_type_name(t->type));
         return false;
     }
-    tt->to_float(t->data, out.data(), nelem);
+    tt->to_float(data, out.data(), nelem);
     return true;
 }
 
@@ -250,15 +251,14 @@ int main(int argc, char ** argv) {
 
     std::printf("transcribe-quantize: %s -> %s (preset %s)\n", in_path, out_path, preset->name);
 
-    // Load input gguf with tensor data into a ggml_context.
-    //
-    // no_alloc=false + ctx=&ctx_in lets ggml allocate one big buffer
-    // and load every tensor's bytes into it. After this returns, every
-    // ggml_tensor in ctx_in has a valid `data` pointer pointing into
-    // that buffer. The data lives until ggml_free(ctx_in).
+    // Load the input gguf's metadata only (no_alloc=true): ctx_in holds
+    // shapes/types, and each tensor's bytes are read from the file one
+    // at a time in the requant loop. Peak memory is then the output
+    // context plus one source tensor, not input + output (a 2B BF16
+    // model would otherwise need ~7 GB to produce its Q8_0).
     ggml_context *   ctx_in = nullptr;
     gguf_init_params in_params{};
-    in_params.no_alloc     = false;
+    in_params.no_alloc     = true;
     in_params.ctx          = &ctx_in;
     gguf_context * gguf_in = gguf_init_from_file(in_path, in_params);
     if (gguf_in == nullptr) {
@@ -269,6 +269,29 @@ int main(int argc, char ** argv) {
     const int64_t n_tensors = gguf_get_n_tensors(gguf_in);
     std::printf("input: %lld tensors\n", (long long) n_tensors);
 
+    std::unique_ptr<FILE, int (*)(FILE *)> in_file_owner(std::fopen(in_path, "rb"), &std::fclose);
+    FILE *                                 in_file = in_file_owner.get();
+    if (in_file == nullptr) {
+        std::fprintf(stderr, "transcribe-quantize: failed to open %s\n", in_path);
+        gguf_free(gguf_in);
+        return 1;
+    }
+    // Reads tensor `idx`'s raw bytes from the data section into dst.
+    const size_t data_offset       = gguf_get_data_offset(gguf_in);
+    auto         read_tensor_bytes = [&](int64_t idx, void * dst, size_t nbytes) -> bool {
+        const size_t off = data_offset + gguf_get_tensor_offset(gguf_in, idx);
+#ifdef _WIN32
+        const int seek_rc = _fseeki64(in_file, (__int64) off, SEEK_SET);
+#else
+        const int seek_rc = fseeko(in_file, (off_t) off, SEEK_SET);
+#endif
+        if (seek_rc != 0 || std::fread(dst, 1, nbytes, in_file) != nbytes) {
+            std::fprintf(stderr, "transcribe-quantize: short read of tensor %s\n", gguf_get_tensor_name(gguf_in, idx));
+            return false;
+        }
+        return true;
+    };
+
     // Plan: per-tensor target type + total output buffer size.
     //
     // We need a fresh ggml_context for the output tensors that owns
@@ -276,15 +299,12 @@ int main(int argc, char ** argv) {
     // ggml_row_size() across the chosen output types, plus per-tensor
     // metadata overhead, plus alignment slack.
     //
-    // Iterate via the gguf side rather than ggml's object list:
-    // when ggml_init_from_file uses no_alloc=false, gguf.cpp allocates
-    // a single i8 "GGUF tensor data binary blob" inside ctx_in to
-    // hold the raw bytes (gguf.cpp:789), then makes every real tensor
-    // a view into it. ggml_get_first_tensor would return that blob
-    // first; using gguf_get_tensor_name + ggml_get_tensor walks only
-    // the named gguf tensors and skips the blob.
+    // Iterate via the gguf side rather than ggml's object list: the
+    // gguf index is what read_tensor_bytes needs to locate each
+    // tensor's bytes in the file, and it walks only named tensors.
     struct PlanEntry {
-        ggml_tensor * src;
+        int64_t       idx;         // gguf tensor index (for the file read)
+        ggml_tensor * src;         // metadata only; no data (no_alloc input)
         ggml_type     dst_type;
         size_t        dst_nbytes;  // ggml_row_size(dst_type, ne0) * nrows
     };
@@ -317,7 +337,7 @@ int main(int argc, char ** argv) {
         const size_t row_size = ggml_row_size(dst_type, t->ne[0]);
         const size_t nb       = row_size * (size_t) nrows;
 
-        plan.push_back({ t, dst_type, nb });
+        plan.push_back({ i, t, dst_type, nb });
         total_data_bytes += nb;
         // Round up to ggml's alignment so each tensor starts on a
         // 32-byte boundary inside the output context buffer.
@@ -383,9 +403,10 @@ int main(int argc, char ** argv) {
     move_bulk_kv_last(gguf_out);
 
     // Per-tensor: dequant → fp32 → requant → add to ctx_out.
-    std::vector<float> fp32_scratch;
-    int64_t            requantized = 0;
-    int64_t            copied      = 0;
+    std::vector<float>   fp32_scratch;
+    std::vector<uint8_t> src_scratch;
+    int64_t              requantized = 0;
+    int64_t              copied      = 0;
 
     for (const PlanEntry & e : plan) {
         ggml_tensor * src = e.src;
@@ -412,12 +433,19 @@ int main(int argc, char ** argv) {
         // an f16 input, and the F16 conv kernels when quantizing an
         // already-f16 input, etc.
         if (src->type == dst->type) {
-            std::memcpy(dst->data, src->data, ggml_nbytes(src));
+            if (!read_tensor_bytes(e.idx, dst->data, ggml_nbytes(src))) {
+                ggml_free(ctx_out);
+                gguf_free(gguf_in);
+                gguf_free(gguf_out);
+                return 1;
+            }
             ++copied;
         } else {
-            // Real requant. Step 1: dequantize the source to fp32 in
-            // a host scratch buffer.
-            if (!dequantize_to_f32(src, fp32_scratch)) {
+            // Real requant. Step 1: read the source bytes and dequantize
+            // them to fp32 in host scratch buffers.
+            src_scratch.resize(ggml_nbytes(src));
+            if (!read_tensor_bytes(e.idx, src_scratch.data(), src_scratch.size()) ||
+                !dequantize_to_f32(src, src_scratch.data(), fp32_scratch)) {
                 ggml_free(ctx_out);
                 gguf_free(gguf_in);
                 gguf_free(gguf_out);
